@@ -1357,6 +1357,13 @@ final class WorldSession {
             // 12 is "the server crashed": Eric's restarts itself, so retry like a
             // server fail, unless it keeps crashing the moment we arrive (a
             // broken spot under our feet crashed it five times in two minutes).
+            if code == 12 {
+                // Where we stood when the server fell over, so a run of crashes
+                // can be read for a place or an action without replaying the log.
+                let f = self.player.snapshot().feet
+                print("[session] server crashed while we stood at (\(Int(f.x.rounded())), \(Int(f.y.rounded())), \(Int(f.z.rounded()))) \(Self.clockTime())"); fflush(stdout)
+                self.goEasyOnServer()
+            }
             let crashLoop = code == 12 && !self.crashRetryAllowed()
             if crashLoop { reason += " It crashed every time you joined here; something at this spot breaks the server." }
             if !crashLoop, self.client.deniedReconnect || code == 8 || code == 9 || code == 12 {
@@ -1388,9 +1395,40 @@ final class WorldSession {
         // postEntities on that queue, so writing it from the main-thread slider
         // callback would race (client.wantedRange already hops for the same reason).
         queue.async { [weak self] in
-            self?.mobRenderDist = min(96, Float(blocks * 16))
-            self?.client.wantedRange = blocks
-            print("[view] distance \(blocks) blocks (live)"); fflush(stdout)
+            guard let self else { return }
+            self.mobRenderDist = min(96, Float(blocks * 16))
+            self.client.wantedRange = self.serverIsFragile ? min(blocks, Self.fragileRange) : blocks
+            print("[view] distance \(blocks) blocks (live)\(self.serverIsFragile ? ", capped at \(Self.fragileRange) while the server is fragile" : "")"); fflush(stdout)
+        }
+    }
+
+    // Eric's server falls over with an internal error every few minutes in the
+    // Nether, in wide open views and in places he hasn't been: all generation
+    // load, and the only lever this side of the wire is how much of it we ask
+    // for. After a crash, ask for 6 blocks instead of the slider's 11 for a
+    // quarter of an hour: fewer fresh chunks a minute, fewer rolls of whatever
+    // dies in mapgen. Session-queue state.
+    private var fragileUntil: Double = 0
+    private static let fragileRange = 6, fragileFor: Double = 900
+    private var serverIsFragile: Bool { AppClock.seconds < fragileUntil }
+    private func goEasyOnServer() {
+        let first = !serverIsFragile
+        fragileUntil = AppClock.seconds + Self.fragileFor
+        if client.wantedRange > Self.fragileRange {
+            client.wantedRange = Self.fragileRange
+            print("[view] server crashed: view distance capped at \(Self.fragileRange) blocks for \(Int(Self.fragileFor / 60)) min"); fflush(stdout)
+        }
+        if first {
+            noticeText = "Server crashed. View distance lowered to \(Self.fragileRange) for 15 min to go easier on it."
+            noticeExpiry = AppClock.seconds + 10
+        }
+        queue.asyncAfter(deadline: .now() + Self.fragileFor + 1) { [weak self] in
+            guard let self, !self.serverIsFragile else { return }
+            let want = ViewSettings.shared.blocks
+            if self.client.wantedRange < want {
+                self.client.wantedRange = want
+                print("[view] fragile period over: view distance back to \(want) blocks"); fflush(stdout)
+            }
         }
     }
 
@@ -3449,13 +3487,15 @@ final class WorldSession {
             // on desktop you sink; in VR that drifts you away from the panel
             // and, from the surface, under water. Hold the depth instead.
             let panelUp = inventoryOpen || formspecOpen || keyboardOpen || koganeMenuOpen
-            let vy = player.buoyantVY(dt: dt, submerged: submerged, swimUp: gi.jump && !panelUp, hold: panelUp)
+            let holdUnsent = standingInUnsent(feet0)   // see the land branch
+            let vy = holdUnsent ? 0 : player.buoyantVY(dt: dt, submerged: submerged, swimUp: gi.jump && !panelUp, hold: panelUp)
             // Sweep server knockback here too (like the land branch): you can be
             // pushed by explosions/mobs in water, and — importantly — this decays
             // the impulse. Skipping it left an impulse taken underwater sitting
             // undecayed in _extVel until you surfaced, then firing as a lurch.
             let kb = player.takeExternalDelta(dt: dt)
-            let r = collideMove(feet: feet0, delta: SIMD3(dx + kb.x, vy * dt, dz + kb.y), grounded: false)
+            let r = holdUnsent ? (feet: feet0, hitFloor: false, hitCeil: false)
+                : collideMove(feet: feet0, delta: SIMD3(dx + kb.x, vy * dt, dz + kb.y), grounded: false)
             var newVy = vy
             if r.hitCeil && newVy > 0 { newVy = 0 }
             if r.hitFloor && newVy < 0 { newVy = 0 }
@@ -3467,6 +3507,18 @@ final class WorldSession {
             // horizontal hit steps up rises <= stepHeight (slabs, stairs), so full
             // blocks still need a jump and you hit your head indoors.
             var (feet, vy, grounded) = player.physics()
+            // Luanti (collision.cpp) moves nothing and zeroes the speed when the
+            // sweep touches an "ignore" node, a block the server hasn't sent
+            // yet. Without that, a teleport or portal arrival onto ground the
+            // client hadn't received yet fell straight through it: the sim
+            // landed on a bridge deck the server had placed, dropped 20 nodes
+            // and died in the lava before the deck's block arrived.
+            let holdUnsent = standingInUnsent(feet)
+            if holdUnsent != unsentHold {
+                unsentHold = holdUnsent
+                print(holdUnsent ? "[move] holding: the ground here hasn't arrived yet" : "[move] ground arrived, moving again"); fflush(stdout)
+            }
+            if holdUnsent { vy = 0 }
             // Physical locomotion: your real steps move the character. The head's
             // horizontal offset from the room anchor (PlayerState.roomAnchor) is
             // walked off through collision each tick and the anchor follows by
@@ -3569,7 +3621,8 @@ final class WorldSession {
             }
             let mdx = dx, mdz = dz
             let kb = player.takeExternalDelta(dt: dt)   // server knockback (PLAYER_SPEED), swept against walls
-            let r = collideMove(feet: feet, delta: SIMD3(mdx + kb.x, vy * dt, mdz + kb.y), grounded: grounded, climbing: climbing)
+            let r = holdUnsent ? (feet: feet, hitFloor: false, hitCeil: false)
+                : collideMove(feet: feet, delta: SIMD3(mdx + kb.x, vy * dt, mdz + kb.y), grounded: grounded, climbing: climbing)
             // Autojump (localplayer.cpp handleAutojump), when the setting is on:
             // on the ground, walking, not already jumping or sneaking, and this
             // tick's move came up short (ran into something). If the box one
@@ -6836,6 +6889,17 @@ final class WorldSession {
     private var minimapArrowLayer = -1
     private var minimapNeedleLayer = -1         // the north needle on the rim
     private var minimapDrawn = false            // this frame: top-right HUD elements move left
+    // mcl_maps shows a held map as an image at (0.75, 0.8) with the player
+    // marker at the same position, which on our HUD sat under the minimap and
+    // the coordinate readout (Eric's 2026-11-28 screenshot). While a map is
+    // held it takes the minimap's spot at the minimap's size and the minimap
+    // steps aside; the coordinates hang below it as they do below the minimap.
+    private var mapHeld = false
+    private var mapNativePx: Float = 700        // the map image's drawn width before the fix
+    private static func isHeldMap(_ e: Client.HudElement) -> Bool {
+        e.type == 0 && abs(e.pos.x - 0.75) < 0.001 && abs(e.pos.y - 0.8) < 0.001 && e.align.y < 0
+            && !e.text.isEmpty && e.text != "blank.png"
+    }
     private static let minimapRadiusPx: Float = 210   // nominal HUD px
     private var minimapBuiltAt: Double = 0
     private var minimapCentre = SIMD3<Int>(Int.min, Int.min, Int.min)
@@ -7180,8 +7244,17 @@ final class WorldSession {
             // hang below it, and the potion icons and timers below those.
             // (Sliding the effects left put the timers on the boss bar's end.)
             if e.pos.x >= 0.99, e.pos.y <= 0.01 {
-                if minimapDrawn { anchor.y += 2 * Self.minimapRadiusPx + 30 }
+                if minimapDrawn || mapHeld { anchor.y += 2 * Self.minimapRadiusPx + 30 }
                 if hasCoords, !Self.isCoordinateId(id) { anchor.y += 84 * Self.hudSizeBoost }   // the coordinate block: rows 22 to 54, the biome line, and a gap
+            }
+            // The held map and its marker: onto the minimap's spot, at its size.
+            var mapFix: (anchor: SIMD2<Float>, f: Float)? = nil
+            if mapHeld, e.type == 0, abs(e.pos.x - 0.75) < 0.001, abs(e.pos.y - 0.8) < 0.001 {
+                let R = Self.minimapRadiusPx
+                let centre = SIMD2<Float>(hudScreen.x - 40 - R, 3 * Self.hudSizeBoost + R)   // drawMinimap's cpx
+                let f = 2 * R / max(mapNativePx, 1)
+                if e.align.y < 0 { mapFix = (centre + SIMD2(0, R), f) }                 // the map: bottom edge under the centre
+                else { mapFix = (centre + e.offset * Self.hudSizeBoost * f, 1) }         // the marker: its offset scaled with the map
             }
             switch e.type {
             case 1:                                              // text
@@ -7256,6 +7329,7 @@ final class WorldSession {
                 let maxW = hudScreen.x * 0.5
                 if e.scale.x > 0, dst.x > maxW { dst *= maxW / dst.x }
                 var base = anchor
+                if let mapFix { dst *= mapFix.f; base = mapFix.anchor }
                 if e.type == 5 { guard let p = pixel(ofNode: e.worldPos) else { continue }; base = p + e.offset * Self.hudSizeBoost }
                 let c = at(base + e.align * dst / 2)
                 if e.name == "award_bg" { awardBox = (base + e.align * dst / 2 - dst / 2, base + e.align * dst / 2 + dst / 2) }
@@ -8395,7 +8469,11 @@ final class WorldSession {
         // HUD_SET_FLAGS bit 5 is the engine minimap: a server that turns it off
         // (hudFlags defaults to all on) turns ours off too.
         let minimapAllowed = (client.hudFlags & (1 << 5)) != 0
-        minimapDrawn = (ViewSettings.shared.minimap || minimapForced) && minimapAllowed && !dead && !koganeMenuOpen
+        if let m = client.hudElements.values.first(where: { Self.isHeldMap($0) }) {
+            mapHeld = true
+            mapNativePx = (hudImage(m.text)?.src.x ?? 140) * max(m.scale.x, 0.01) * Self.hudSizeBoost
+        } else { mapHeld = false }
+        minimapDrawn = (ViewSettings.shared.minimap || minimapForced) && minimapAllowed && !dead && !koganeMenuOpen && !mapHeld
         if !koganeMenuOpen { appendServerHUD(eye: eye, cosY: cy, sinY: sy, v: &ov, idx: &oi) }
         if minimapDrawn {
             // Repaint when you cross into another node (throttled: running
@@ -11814,6 +11892,15 @@ final class WorldSession {
     }
 
     /// Solid boxes of every node the swept player box could touch.
+    private var unsentHold = false
+    /// The node at the feet or the one under it is in a mapblock the server
+    /// hasn't sent (CONTENT_IGNORE): nothing to stand on or fall through yet.
+    private func standingInUnsent(_ feet: SIMD3<Float>) -> Bool {
+        let n = SIMD3(Int(floor(feet.x)), Int(floor(feet.y)), Int(floor(feet.z)))
+        return client.world.nodeId(n) == WorldMap.CONTENT_IGNORE
+            || client.world.nodeId(n &- SIMD3(0, 1, 0)) == WorldMap.CONTENT_IGNORE
+    }
+
     private func solidBoxes(around box: AABB, climbing: Bool = false) -> [AABB] {
         var out: [AABB] = []
         let lo = SIMD3(Int(floor(box.lo.x)), Int(floor(box.lo.y)), Int(floor(box.lo.z)))

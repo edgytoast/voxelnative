@@ -378,11 +378,11 @@ struct ContentView: View {
         Task { await loginThenOpenWorld() }
     }
 
-    /// Connect from the launcher and open the world only once the server has
-    /// accepted the login, so a dead server or a wrong password stays here with
-    /// the reason instead of dropping the player into an empty immersive space.
-    /// 30 s covers the reconnects a relaunch needs while the server still holds
-    /// our name from an unclean exit (~30 s).
+    /// Connect from the launcher: open the immersive space and wait for a
+    /// rendered frame, then log in, then reveal the world once it is up. A
+    /// dead server or a wrong password closes the space again and leaves the
+    /// reason on the launcher. 30 s covers the reconnects a relaunch needs
+    /// while the server still holds our name from an unclean exit (~30 s).
     static let loginTimeout: TimeInterval = 30
     /// Stop a connect attempt from the launcher. The session's own stop
     /// sends the goodbye and drops any pending reconnect.
@@ -399,19 +399,26 @@ struct ContentView: View {
     }
     private func loginThenOpenWorld() async {
         appModel.observeLifecycle()
+        // Picture first, then the world. Nothing logs in until the compositor
+        // is rendering, so a layer that comes up paused can never leave the
+        // character standing blind among mobs. (2026-11-28: a launch with a
+        // paused layer logged in anyway; the player was hit, knocked off a
+        // bridge and saved mid-air over lava, and the next login fell in.)
+        guard await openSpaceAndWaitForFrames() else { connecting = false; return }
         appModel.startSession()
         let deadline = Date().addingTimeInterval(Self.loginTimeout)
         while true {
-            if !connecting { return }   // cancelled from the launcher
+            if !connecting { await closeSpace(); return }   // cancelled from the launcher
             switch appModel.connPhase {
             case .streaming, .playing:
-                await openWorld(); return
+                await revealWorld(); return
             case .failed:
-                appModel.session.stop(); connecting = false; return
+                appModel.session.stop(); await closeSpace(); connecting = false; return
             default:
                 if Date() >= deadline {
                     print("[launcher] login timed out after \(Int(Self.loginTimeout))s"); fflush(stdout)
                     appModel.session.stop()
+                    await closeSpace()
                     // After the stop settles: a reconnect phase the session queue
                     // already posted would otherwise land on top of this.
                     try? await Task.sleep(nanoseconds: 300_000_000)
@@ -422,6 +429,45 @@ struct ContentView: View {
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
+    }
+
+    /// Close the immersive space as a deliberate act (no "resume the world"
+    /// dance when the layer goes away).
+    private func closeSpace() async {
+        guard appModel.immersiveSpaceState != .closed else { return }
+        appModel.exitingByUser = true
+        await dismissImmersiveSpace()
+        appModel.immersiveSpaceState = .closed
+    }
+
+    /// Open the immersive space and wait for the compositor to render a frame.
+    /// True once frames flow. A layer that is still paused six seconds after
+    /// the space opened gets one close-and-reopen; if that stays paused too it
+    /// is a display failure: the space is closed and the launcher shows why.
+    /// (Exit to menu + Play was the manual cure; this is the same thing done
+    /// for them, and without logging in blind meanwhile.)
+    private func openSpaceAndWaitForFrames() async -> Bool {
+        if appModel.immersiveSpaceState == .open { return true }
+        for attempt in 0..<2 {
+            appModel.immersiveSpaceState = .inTransition
+            let result = await openImmersiveSpace(id: appModel.immersiveSpaceID)
+            print("openImmersiveSpace(\(attempt == 0 ? appModel.immersiveSpaceID : "reopen")) -> \(result)"); fflush(stdout)
+            guard case .opened = result else { appModel.immersiveSpaceState = .closed; return false }
+            let t0 = Date()
+            while Date().timeIntervalSince(t0) < 6 {
+                if appModel.immersiveSpaceState == .open {
+                    if attempt > 0 { print("[launcher] layer running after the reopen"); fflush(stdout) }
+                    return true
+                }
+                if !connecting { await closeSpace(); return false }   // cancelled from the launcher
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            print("[launcher] layer not running 6 s after the space opened" + (attempt == 0 ? "; reopening it" : ": display failure")); fflush(stdout)
+            await closeSpace()
+        }
+        sessionNote("display failure: layer paused at launch, reopen didn't help")
+        appModel.connPhase = .failed("the headset's display didn't start; try Play again")
+        return false
     }
     /// Launch a favorite directly: load it into the editor (so state stays in
     /// sync and a return to the launcher shows it) and connect in one action, so
@@ -516,42 +562,29 @@ struct ContentView: View {
         .onChange(of: value.wrappedValue) { _, v in onChange(v) }
     }
 
-    private func openWorld() async {
-        guard appModel.immersiveSpaceState == .closed else { return }
-        appModel.immersiveSpaceState = .inTransition
-        let result = await openImmersiveSpace(id: appModel.immersiveSpaceID)
-        print("openImmersiveSpace(\(appModel.immersiveSpaceID)) -> \(result)"); fflush(stdout)
-        if case .opened = result {
-            // Keep the launcher (with its status + spinner) in front of the
-            // loading world until the world is actually up, so the user never
-            // stares at a bare skybox unsure it's working. If the connection
-            // fails, close the immersive space and stay on the launcher with the
-            // reason shown (rather than dumping them into an empty skybox).
-            // No blind timeout: the phase drives the outcome, and reconnect
-            // attempts cap out to `.failed("server unreachable")` on their own.
-            // Safety net: if we authenticate and stream but no geometry ever
-            // posts (rare), reveal the world anyway after 45s rather than
-            // hanging on the launcher forever.
-            let stallDeadline = Date().addingTimeInterval(45)
-            while true {
-                if appModel.worldReady { break }                 // world is up
-                if case .failed = appModel.connPhase { break }   // give up, show reason
-                if Date() >= stallDeadline { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            if case .failed = appModel.connPhase {
-                await dismissImmersiveSpace()
-                appModel.immersiveSpaceState = .closed
-                appModel.session.stop()          // stop the retry loop; the user re-taps Connect
-                connecting = false
-            } else {
-                dismissWindow(id: appModel.launcherWindowID)   // hide the launcher while in-world
-                print("[launcher] dismissed (world ready)"); fflush(stdout)
-                connecting = false                             // reset so a later return to the launcher is clean
-            }
-        } else {
-            appModel.immersiveSpaceState = .closed
+    /// The world is logging in behind the launcher. Keep the launcher (with
+    /// its status + spinner) in front until the world is actually up and on
+    /// screen, so the user never stares at a bare skybox unsure it's working.
+    /// If the connection fails, close the immersive space and stay on the
+    /// launcher with the reason. Safety net: if we authenticate and stream but
+    /// no geometry ever posts (rare), reveal the world anyway after 45s.
+    private func revealWorld() async {
+        let stallDeadline = Date().addingTimeInterval(45)
+        while true {
+            if appModel.worldReady && appModel.immersiveSpaceState == .open { break }   // up and on screen
+            if case .failed = appModel.connPhase { break }   // give up, show reason
+            if !connecting { await closeSpace(); return }     // cancelled
+            if Date() >= stallDeadline { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        if case .failed = appModel.connPhase {
+            await closeSpace()
+            appModel.session.stop()          // stop the retry loop; the user re-taps Connect
             connecting = false
+        } else {
+            dismissWindow(id: appModel.launcherWindowID)   // hide the launcher while in-world
+            print("[launcher] dismissed (world ready)"); fflush(stdout)
+            connecting = false                             // reset so a later return to the launcher is clean
         }
     }
 }
