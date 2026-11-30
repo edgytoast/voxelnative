@@ -424,6 +424,32 @@ final class WorldSession {
     /// Whether start() has run without a stop() since (main thread).
     var isRunning: Bool { started }
     private var prevDig = false, prevPlace = false
+    // Panic chord: the four face buttons (square, triangle, cross, circle), or
+    // both grips with both stick clicks, held together for 0.7 s leaves the
+    // server (the clean goodbye removes the character from the world at once)
+    // and returns to the launcher. For when you can't see: 2026-11-28 the
+    // display came up paused with the player standing among wither skeletons,
+    // and the only way out was a menu you have to look at. Neither chord is
+    // anything you do by accident, and neither needs a picture. Checked
+    // before any other input gating, so it works dead, in a panel, or with
+    // the menu open. (The face buttons still do their own thing on the way
+    // down: the hotbar steps and the inventory flicks open; the logout
+    // follows a moment later.) A short double buzz confirms it.
+    private var panicHold: Float = 0
+    private func panicChord(_ gi: GameInput.State, dt: Float) {
+        let faces = gi.hotbarPrev && gi.hotbarNext && gi.cross && gi.inventory
+        let clench = gi.gripL && gi.gripR && gi.sneakButton && gi.dismissChat
+        let held = faces || clench
+        if !held { panicHold = 0; return }
+        panicHold += dt
+        guard panicHold >= 0.7 && panicHold - dt < 0.7 else { return }   // once, when the hold crosses the mark
+        print("[panic] chord held: leaving the server \(Self.clockTime())"); fflush(stdout)
+        sessionNote("panic chord: left the server")
+        input.rumble(intensity: 1.0, sharpness: 0.6, duration: 0.15)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.input.rumble(intensity: 1.0, sharpness: 0.6, duration: 0.15) }
+        DispatchQueue.main.async { [weak self] in self?.appModel?.requestExit(.toMenu) }
+    }
+
     // Drop chord: right trigger + right grip together = desktop Q.
     private var dropChordLatched = false        // chord fired; both buttons ignored until both release
     private var chordWait: Float = 0            // a lone press waits this long for its partner
@@ -1397,38 +1423,53 @@ final class WorldSession {
         queue.async { [weak self] in
             guard let self else { return }
             self.mobRenderDist = min(96, Float(blocks * 16))
-            self.client.wantedRange = self.serverIsFragile ? min(blocks, Self.fragileRange) : blocks
-            print("[view] distance \(blocks) blocks (live)\(self.serverIsFragile ? ", capped at \(Self.fragileRange) while the server is fragile" : "")"); fflush(stdout)
+            let cap = self.fragileCap(at: self.player.snapshot().feet)
+            self.client.wantedRange = cap.map { min(blocks, $0) } ?? blocks
+            print("[view] distance \(blocks) blocks (live)\(cap != nil ? ", capped at \(cap!) near the server crash" : "")"); fflush(stdout)
         }
     }
 
     // Eric's server falls over with an internal error every few minutes in the
     // Nether, in wide open views and in places he hasn't been: all generation
     // load, and the only lever this side of the wire is how much of it we ask
-    // for. After a crash, ask for 6 blocks instead of the slider's 11 for a
-    // quarter of an hour: fewer fresh chunks a minute, fewer rolls of whatever
-    // dies in mapgen. Session-queue state.
-    private var fragileUntil: Double = 0
-    private static let fragileRange = 6, fragileFor: Double = 900
-    private var serverIsFragile: Bool { AppClock.seconds < fragileUntil }
+    // for. After a crash, ask for less than the slider wants while we stay
+    // near where it happened: 6 blocks within 150 nodes of the crash, 8 out to
+    // 300, the slider's value beyond that or in another realm (Eric: it
+    // shouldn't just persist). A quarter of an hour clears it regardless. A
+    // new crash moves the spot and restarts the clock. Session-queue state.
+    private var fragile: (pos: SIMD3<Float>, until: Double)? = nil
+    private static let fragileFor: Double = 900
+    private var serverIsFragile: Bool { fragile.map { AppClock.seconds < $0.until } ?? false }
+    private static func realm(of y: Float) -> Int { y < -28800 && y > -29200 ? 1 : (y < -26800 && y > -27200 ? 2 : 0) }
+    /// The cap that applies at `feet`, or nil for none.
+    private func fragileCap(at feet: SIMD3<Float>) -> Int? {
+        guard let f = fragile, AppClock.seconds < f.until else { return nil }
+        if Self.realm(of: feet.y) != Self.realm(of: f.pos.y) { return nil }
+        let d = simd_length(SIMD2(feet.x - f.pos.x, feet.z - f.pos.z))
+        return d < 150 ? 6 : d < 300 ? 8 : nil
+    }
     private func goEasyOnServer() {
         let first = !serverIsFragile
-        fragileUntil = AppClock.seconds + Self.fragileFor
-        if client.wantedRange > Self.fragileRange {
-            client.wantedRange = Self.fragileRange
-            print("[view] server crashed: view distance capped at \(Self.fragileRange) blocks for \(Int(Self.fragileFor / 60)) min"); fflush(stdout)
-        }
+        fragile = (player.snapshot().feet, AppClock.seconds + Self.fragileFor)
+        applyFragileRange(force: true)
         if first {
-            noticeText = "Server crashed. View distance lowered to \(Self.fragileRange) for 15 min to go easier on it."
+            noticeText = "Server crashed. View distance lowered near here to go easier on it."
             noticeExpiry = AppClock.seconds + 10
         }
-        queue.asyncAfter(deadline: .now() + Self.fragileFor + 1) { [weak self] in
-            guard let self, !self.serverIsFragile else { return }
-            let want = ViewSettings.shared.blocks
-            if self.client.wantedRange < want {
-                self.client.wantedRange = want
-                print("[view] fragile period over: view distance back to \(want) blocks"); fflush(stdout)
-            }
+    }
+    /// Keep the requested range at the slider's value or the cap for where we
+    /// stand, whichever is lower; logged when it changes. Called from the
+    /// position heartbeat (every 5 s) and on a crash.
+    private var lastFragileCap: Int? = nil
+    private func applyFragileRange(force: Bool = false) {
+        let cap = fragileCap(at: player.snapshot().feet)
+        if !force && cap == lastFragileCap { return }
+        lastFragileCap = cap
+        if cap == nil { fragile = nil }   // out of range, other realm or timed out: forget it
+        let want = cap.map { min(ViewSettings.shared.blocks, $0) } ?? ViewSettings.shared.blocks
+        if client.wantedRange != want {
+            client.wantedRange = want
+            print(cap != nil ? "[view] near the crash: view distance capped at \(want) blocks" : "[view] away from the crash: view distance back to \(want) blocks"); fflush(stdout)
         }
     }
 
@@ -2820,6 +2861,7 @@ final class WorldSession {
         player.setVignette(vig)
         input.textEntry = keyboardOpen
         var gi = input.poll()
+        panicChord(gi, dt: dt)
         #if targetEnvironment(simulator)
         SimControl.shared.drain(answer: { simAnswer($0) }, sendChat: { client.sendChat($0) })
         // -vrdev.flyTest 1: free_move parity. Grant fly, double-tap
@@ -3803,6 +3845,7 @@ final class WorldSession {
         }
         posLogTimer += Double(dt)
         if posLogTimer >= 5 { posLogTimer = 0
+            if fragile != nil { applyFragileRange() }
             let gts = groundTop.map { String($0) } ?? "nil"
             print("[session] pos \(s.feet) groundTop=\(gts) grounded=\(gnd) vy=\(vy) inLiquid=\(inLiquid) at=\(Self.clockTime()) view=\(client.wantedRange) mapblocks=\(client.world.blocks.count) \(Self.healthNote())"); fflush(stdout) }
         // Underground the engine slides the sky and fog toward the "indoors"
