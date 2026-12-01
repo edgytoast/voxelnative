@@ -1243,14 +1243,17 @@ actor Renderer {
                 // -Z forward out of the knuckles (measured, see
                 // accessoryXforms). The tool runs up +Y, head above the fist,
                 // edge toward the knuckles on -Z, flat against the palm on
-                // +-X: icon +X -> +Y, icon -Y (the edge) -> -Z, icon +Z (the
-                // flat) -> +X, a cyclic swap of the axes. The handle corner
-                // sits 5 cm below the anchor so the handle end pokes out of
-                // the bottom of the fist.
+                // +-X. With the handle's diagonal laid along icon +X the head
+                // and its edge lie on icon +Y (up-left of the handle in these
+                // icons), so: icon +X -> +Y, icon +Y (the edge) -> -Z, icon +Z
+                // (the icon's front) -> -X, the side the player's eye is on.
+                // (Sending icon -Y forward put the head at the player's
+                // shoulder.) The handle corner sits 5 cm below the anchor so
+                // the handle end pokes out of the bottom of the fist.
                 var cyc = matrix_identity_float4x4
-                cyc.columns.0 = SIMD4<Float>(0, 1, 0, 0)
-                cyc.columns.1 = SIMD4<Float>(0, 0, 1, 0)
-                cyc.columns.2 = SIMD4<Float>(1, 0, 0, 0)
+                cyc.columns.0 = SIMD4<Float>(0, 1, 0, 0)    // icon +X (handle->tip) -> +Y
+                cyc.columns.1 = SIMD4<Float>(0, 0, -1, 0)   // icon +Y (the edge) -> -Z forward
+                cyc.columns.2 = SIMD4<Float>(-1, 0, 0, 0)   // icon +Z (front) -> -X, toward the eye
                 let held = hand * matrix4x4_rotation(radians: swing, axis: SIMD3(1, 0, 0))
                          * matrix4x4_translation(0.0, -0.05 + dipY, 0.0)
                          * cyc * iconDiag
