@@ -385,6 +385,23 @@ fragment float4 glassFragment(ColorInOut in [[stage_in]])
     return float4(0.03, 0.03, 0.05, 0.5 * a);
 }
 
+// The spyglass lens disc. Its picture is a plain 2D render target (the world
+// at the zoom FOV), not the model-texture array entityFragment reads: drawn
+// with that pipeline the disc showed model layer 0, whichever icon baked
+// first, instead of the view. The outer 8% is a dark rim so the glass reads
+// as a scope rather than a magnified patch floating in the world.
+fragment float4 lensFragment(ColorInOut in [[stage_in]],
+                             texture2d<half> lens [[ texture(TextureIndexColor) ]])
+{
+    constexpr sampler s(mag_filter::linear, min_filter::linear);
+    float r = length(in.uv - 0.5) * 2.0;             // 0 at the centre, 1 at the disc edge
+    if (r > 1.0) { discard_fragment(); }
+    float rim = smoothstep(0.90, 0.93, r);
+    float2 uv = (in.uv - 0.5) / 0.92 + 0.5;          // the picture fills the glass inside the rim
+    float3 c = float3(lens.sample(s, uv).rgb);
+    return float4(mix(c, float3(0.03, 0.03, 0.03), rim), 1.0);
+}
+
 // Solid opaque blocks (NDT_NORMAL cubes): no discard, so the GPU can run depth
 // tests before the fragment shader and skip occluded surfaces. Byte-for-
 // byte the same colour as fragmentShader for a fully-opaque texel.
@@ -590,7 +607,7 @@ fragment float4 skyFragment(SkyInOut in [[stage_in]],
     if (uniforms.skyStars.w > 0.5 && rw.y > 0.03) {
         float2 drift = float2(uniforms.skyClouds.z, uniforms.skyClouds.w) * uniforms.sunDir.w * 0.003;
         float2 cp = rw.xz / rw.y * (0.5 * uniforms.skyClouds.y) + drift;
-        // The baked fbm tiles every 8 lattice cells of the old skyFbm(cp * 1.5).
+        // cloudNoise tiles every 8 lattice cells (Renderer.cloudNoiseTexture), so scale cp by 1.5/8.
         constexpr sampler ns(filter::linear, mip_filter::linear, address::repeat);
         float n = float(cloudNoise.sample(ns, cp * (1.5 / 8.0)).r);
         float th = mix(0.75, 0.35, clamp(uniforms.skyClouds.x, 0.0, 1.0));
@@ -649,8 +666,7 @@ fragment float4 handFragment()
 
 fragment float4 deathFragment()
 {
-    // Blood-red cast over the whole view when hp hits 0, so death is obvious
-    // even without a text death screen. Reuses underwaterVertex + the same
+    // Blood-red cast over the whole view when hp hits 0. Reuses underwaterVertex + the same
     // blended fullscreen pass.
     return float4(0.55, 0.0, 0.0, 0.5);
 }
