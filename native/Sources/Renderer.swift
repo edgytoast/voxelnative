@@ -1922,8 +1922,8 @@ actor Renderer {
         // Glass backing behind the low vitals band (HUD layout B): one soft
         // translucent panel in the same low band the hearts/hunger rows occupy,
         // projected against the head like the icons so it tracks with them.
-        let gd = 1.35 * ViewSettings.shared.hudDistance * scale   // follows the HUD distance setting
-        let hs = ViewSettings.shared.hudSpread                     // and the spread, like the rows it backs
+        let gd = 1.35 * scale
+        let hs = WorldSession.hudSpread                            // spread like the rows it backs
         func bandDir(_ az: Float, _ e: Float) -> SIMD3<Float> { simd_normalize(fwd + right * tan(az) + up * tan(e)) }
         let pc = headPos + bandDir(0, -0.30 * hs) * gd
         // Hug the vitals rows (they reach ~az ±0.185, one row tall) instead of a
@@ -3077,8 +3077,14 @@ actor Renderer {
 
         renderPassDescriptor.colorAttachments[0].loadAction = .clear
         // Sky colour fills everywhere there is no geometry (full immersion, so
-        // opaque alpha = no passthrough).
-        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0.28, green: 0.55, blue: 0.92, alpha: 1.0)
+        // opaque alpha = no passthrough). Until the world is up the frame is
+        // black and empty: the space opens before the login so a paused layer
+        // is caught first, and a sky behind the launcher's spinner read as
+        // "connected" when nothing was.
+        let worldUp = appModel.worldReady
+        renderPassDescriptor.colorAttachments[0].clearColor = worldUp
+            ? MTLClearColor(red: 0.28, green: 0.55, blue: 0.92, alpha: 1.0)
+            : MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1.0)
         renderPassDescriptor.depthAttachment.loadAction = .clear
         renderPassDescriptor.depthAttachment.clearDepth = 1e-5   // non-zero: visionOS reprojection drops depth==0
         renderPassDescriptor.rasterizationRateMap = drawable.rasterizationRateMaps.first
@@ -3156,10 +3162,12 @@ actor Renderer {
 
         renderEncoder.label = "Primary Render Encoder"
 
-        encodeScene(renderEncoder, viewportsIn: drawable.views.map { $0.textureMap.viewport },
-                    vpBuffer: drawableTarget.viewProjectionBuffer, vpOffset: drawableTarget.viewProjectionBufferOffset,
-                    cullVP: drawableTarget.viewProjectionArray[0].viewProjectionMatrix.0, cullAll: false,
-                    cullVP2: drawable.views.count > 1 ? drawableTarget.viewProjectionArray[0].viewProjectionMatrix.1 : nil)
+        if worldUp {
+            encodeScene(renderEncoder, viewportsIn: drawable.views.map { $0.textureMap.viewport },
+                        vpBuffer: drawableTarget.viewProjectionBuffer, vpOffset: drawableTarget.viewProjectionBufferOffset,
+                        cullVP: drawableTarget.viewProjectionArray[0].viewProjectionMatrix.0, cullAll: false,
+                        cullVP2: drawable.views.count > 1 ? drawableTarget.viewProjectionArray[0].viewProjectionMatrix.1 : nil)
+        }
 
         renderEncoder.endEncoding()
 
